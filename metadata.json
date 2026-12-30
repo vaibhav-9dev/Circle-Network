@@ -1,0 +1,6 @@
+{
+  "name": "Circle",
+  "description": "Private, invite-only, end-to-end encrypted social network with ephemeral message relay and encrypted local storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

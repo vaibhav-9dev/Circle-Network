@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">Circle</string>
+    <string name="tagline">Your friends. Your space. Your privacy.</string>
+
+    <!-- Onboarding -->
+    <string name="action_create_circle">Create owner circle</string>
+    <string name="action_join_invite">Join with invite token</string>
+    <string name="action_continue">Continue</string>
+    <string name="action_back">Back</string>
+    <string name="action_copy">Copy</string>
+    <string name="action_copied">Copied to clipboard</string>
+
+    <!-- Navigation -->
+    <string name="nav_feed">Feed</string>
+    <string name="nav_messages">Messages</string>
+    <string name="nav_circle">Circle</string>
+    <string name="nav_security">Vault</string>
+
+    <!-- Generic Privacy-Safe Notification -->
+    <string name="generic_notification_message">You have a new private message.</string>
+    <string name="generic_notification_post">New private activity in your circle.</string>
+
+    <!-- Security Labels -->
+    <string name="e2ee_badge">End-to-end encrypted</string>
+    <string name="ephemeral_relay_title">Ephemeral Relay Active</string>
+    <string name="ephemeral_relay_subtitle">7-day max TTL · Deleted after local persistence ACK</string>
+    <string name="recovery_warning">If you lose all registered devices and this recovery key, your encrypted history cannot be recovered by anyone—including Circle.</string>
+    <string name="voice_permission_rationale">Microphone access is only used to record encrypted voice notes inside your circle.</string>
+</resources>
