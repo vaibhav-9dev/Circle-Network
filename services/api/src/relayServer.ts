@@ -333,7 +333,17 @@ const AckSchema = z.object({
   localPersistenceConfirmed: z.literal(true),
 });
 
-app.get('/health', (_req, res) => {
+app.get('/', (_req: Request, res: Response) => {
+  res.json({
+    service: 'circle-ephemeral-relay',
+    status: 'online',
+    mode: 'in_memory_ephemeral',
+    health: '/health',
+    websocket: '/ws',
+  });
+});
+
+app.get('/health', (_req: Request, res: Response) => {
   purgeExpiredState();
   res.json({
     status: 'ok',
