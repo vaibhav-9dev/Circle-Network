@@ -56,6 +56,7 @@ import com.example.data.DeviceUi
 import com.example.ui.CircleUiState
 import com.example.ui.components.EncryptionPill
 import com.example.ui.components.InitialsAvatar
+import com.example.ui.components.RenderSyncCard
 import com.example.ui.components.formatRelativeTime
 import com.example.ui.components.formatRemainingTtl
 import com.example.ui.theme.AmberCaution
@@ -80,6 +81,11 @@ fun VaultSecurityScreen(
     onToggleGenericNotifications: (Boolean) -> Unit,
     onToggleScreenshotNotice: (Boolean) -> Unit,
     onWipeAllData: () -> Unit,
+    onCheckRenderHealth: () -> Unit,
+    onConnectRenderOwner: (String) -> Unit,
+    onConnectRenderInvite: (String) -> Unit,
+    onSyncRenderPending: () -> Unit,
+    onDisconnectRender: () -> Unit,
 ) {
     var showWipeDialog by remember { mutableStateOf(false) }
 
@@ -166,6 +172,18 @@ fun VaultSecurityScreen(
                         }
                     }
                 }
+            }
+
+            // Render Live Sync Panel
+            item {
+                RenderSyncCard(
+                    state = state,
+                    onCheckHealth = onCheckRenderHealth,
+                    onConnectOwner = onConnectRenderOwner,
+                    onConnectWithInvite = onConnectRenderInvite,
+                    onSyncPending = onSyncRenderPending,
+                    onDisconnect = onDisconnectRender,
+                )
             }
 
             // Live Ephemeral Relay Inspector

@@ -170,9 +170,9 @@ object CryptoCapabilitiesCatalog {
         ),
         ProtocolCapability(
             id = "render_transport",
-            title = "Live Render WebSocket & Push Gateway",
-            detail = "Production Render Node.js/PostgreSQL relay server code and migrations are included in /services/api and /database. Android app currently runs against the in-process relay engine.",
-            status = ProtocolStatusLevel.BOUNDARY_INCOMPLETE,
+            title = "Live Render WebSocket & Relay Client",
+            detail = "Connected via OkHttp HTTPS + WSS to circle-ephemeral-relay.onrender.com (in-memory, 7d TTL, free tier resets on restart).",
+            status = ProtocolStatusLevel.IMPLEMENTED,
             standard = "TLS 1.3 / WSS",
         ),
     )

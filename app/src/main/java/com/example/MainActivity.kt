@@ -263,6 +263,11 @@ fun CircleApp(vm: CircleViewModel = viewModel()) {
                             onToggleGenericNotifications = vm::toggleGenericNotifications,
                             onToggleScreenshotNotice = vm::toggleScreenshotNotice,
                             onWipeAllData = vm::wipeAllLocalData,
+                            onCheckRenderHealth = vm::checkRenderHealth,
+                            onConnectRenderOwner = vm::connectRenderAsOwner,
+                            onConnectRenderInvite = vm::connectRenderWithInvite,
+                            onSyncRenderPending = vm::syncRenderPending,
+                            onDisconnectRender = vm::disconnectRender,
                         )
                     }
                 }

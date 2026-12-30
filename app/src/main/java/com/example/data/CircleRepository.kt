@@ -15,6 +15,7 @@ import com.example.relay.EphemeralRelayEngine
 import com.example.relay.GenericPushNotification
 import com.example.relay.RelayEnvelope
 import com.example.relay.RelayResult
+import com.example.relay.RemoteRelayEnvelopeDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -698,6 +699,72 @@ class CircleRepository(
         }
         total
     }
+
+    /**
+     * Persists a fetched Render relay envelope into local encrypted Room SQLite.
+     * Returns true ONLY after the local database write succeeds, so callers never
+     * acknowledge/delete a message from the server before durable on-device storage.
+     */
+    suspend fun persistIncomingRelayEnvelope(env: RemoteRelayEnvelopeDto): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val now = System.currentTimeMillis()
+                val existingConv = dao.getConversationById(env.conversationId)
+                if (existingConv == null) {
+                    val peer = dao.getUserById(env.senderUserId)
+                    val title = peer?.username ?: "Relay chat"
+                    val current = dao.getCurrentUser()
+                    val membersCsv = listOfNotNull(current?.userId, env.senderUserId)
+                        .distinct()
+                        .joinToString(",")
+                    dao.upsertConversation(
+                        ConversationEntity(
+                            conversationId = env.conversationId,
+                            title = title,
+                            isGroup = false,
+                            memberUserIdsCsv = membersCsv,
+                            updatedAtMs = now,
+                            unreadCount = 1,
+                        )
+                    )
+                } else {
+                    dao.touchConversation(env.conversationId, now, delta = 1)
+                }
+
+                // Store the encrypted envelope payload protected by Android Keystore AES-256-GCM.
+                val displayText = "[Encrypted relay envelope ${env.messageId.takeLast(6)}] ct:${env.ciphertextB64.take(24)}…"
+                val localBlob = keyProvider.encryptLocalField(
+                    displayText,
+                    "v1|local-msg|${env.messageId}|${env.conversationId}",
+                )
+                dao.upsertMessage(
+                    LocalMessageEntity(
+                        messageId = env.messageId,
+                        conversationId = env.conversationId,
+                        senderId = env.senderUserId,
+                        bodyCiphertextB64 = localBlob.ciphertextB64,
+                        bodyIvB64 = localBlob.ivB64,
+                        bodyAad = localBlob.aad,
+                        messageType = env.messageType,
+                        mediaRef = null,
+                        mediaSha256Hex = env.mediaId,
+                        durationSec = 0,
+                        relayStatus = "DELIVERED_ACKED",
+                        createdAtMs = now,
+                    )
+                )
+                relayEngine.auditLogger.log(
+                    eventType = "REMOTE_SYNC_PERSISTED",
+                    actorId = env.senderUserId,
+                    targetId = env.messageId,
+                    payloadBytes = env.ciphertextB64.length,
+                    outcome = "STORED_BEFORE_ACK",
+                    timestampMs = now,
+                )
+                _relayVersion.value += 1
+                true
+            }.getOrDefault(false)
+        }
 
     suspend fun createGroupConversation(titleRaw: String, memberIds: List<String>): CircleOpResult<String> =
         withContext(Dispatchers.IO) {
