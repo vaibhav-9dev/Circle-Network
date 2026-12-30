@@ -4,7 +4,7 @@ import cors from 'cors';
 import express, { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import helmet from 'helmet';
-import { WebSocket, WebSocketServer } from 'ws';
+import { RawData, WebSocket, WebSocketServer } from 'ws';
 import { z } from 'zod';
 
 /**
@@ -238,7 +238,7 @@ app.disable('x-powered-by');
 app.use(helmet());
 app.use(
   cors({
-    origin: (origin, cb) => {
+    origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
       if (!origin || ALLOWED_ORIGINS.includes(origin)) return cb(null, true);
       return cb(new Error('Origin not allowed'));
     },
@@ -680,7 +680,7 @@ app.post('/v1/relay/ack', requireAuth, (req: AuthedRequest, res: Response) => {
 });
 
 // Periodic in-memory TTL cleanup timer (no paid background worker needed)
-const cleanupTimer = setInterval(() => {
+const cleanupTimer: NodeJS.Timeout = setInterval(() => {
   purgeExpiredState();
 }, CLEANUP_INTERVAL_MS);
 cleanupTimer.unref();
@@ -688,7 +688,7 @@ cleanupTimer.unref();
 const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
-wss.on('connection', (socket, req) => {
+wss.on('connection', (socket: WebSocket, req: http.IncomingMessage) => {
   const authHeader = req.headers.authorization;
   let authedUserId: string | null = null;
 
@@ -713,10 +713,10 @@ wss.on('connection', (socket, req) => {
     }
   } else {
     // Allow first-frame Bearer auth for clients unable to attach WS upgrade headers
-    const authTimeout = setTimeout(() => {
+    const authTimeout: NodeJS.Timeout = setTimeout(() => {
       if (!authedUserId) socket.close(4001, 'Authentication timeout');
     }, 10_000);
-    socket.once('message', (raw) => {
+    socket.once('message', (raw: RawData) => {
       clearTimeout(authTimeout);
       try {
         const msg = JSON.parse(raw.toString()) as { type?: string; token?: string };

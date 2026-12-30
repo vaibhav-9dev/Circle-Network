@@ -2,8 +2,11 @@
   "name": "circle-ephemeral-relay",
   "version": "1.0.0",
   "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "build": "tsc",
+    "build": "tsc -p tsconfig.json",
     "start": "node dist/relayServer.js",
     "dev": "tsx watch src/relayServer.ts"
   },
@@ -13,7 +16,7 @@
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.1.0",
     "ws": "^8.18.1",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
