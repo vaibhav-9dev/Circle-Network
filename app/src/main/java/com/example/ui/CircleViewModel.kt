@@ -94,11 +94,13 @@ data class CircleUiState(
 )
 
 class CircleViewModel(application: Application) : AndroidViewModel(application) {
-    private val keyProvider = KeyProviderFactory.createDefault()
+    private val keyProvider = KeyProviderFactory.createDefault(application)
     private val relayEngine = EphemeralRelayEngine()
     private val renderClient = RenderRelayClient()
     private val renderPrefs = application.getSharedPreferences(RENDER_PREFS_NAME, Context.MODE_PRIVATE)
     private var renderSessionToken: String? = null
+    private var renderRemoteUserId: String? = null
+    private var renderRemoteDeviceId: String? = null
     private val database = CircleDatabase.getInstance(application)
     val repository = CircleRepository(
         dao = database.circleDao(),
@@ -117,6 +119,8 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
         private const val KEY_SESSION_CT = "render_session_ct"
         private const val KEY_SESSION_IV = "render_session_iv"
         private const val KEY_SESSION_AAD = "render_session_aad"
+        private const val KEY_REMOTE_USER_ID = "render_remote_user_id"
+        private const val KEY_REMOTE_DEVICE_ID = "render_remote_device_id"
     }
 
     val users: StateFlow<List<UserProfileUi>> = repository.users
@@ -301,6 +305,7 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                     inviteToken = cleanToken,
                     deviceLabel = deviceLabel,
                     publicKeyB64 = keyProvider.exportIdentityPublicKeyB64(),
+                    agreementPublicKeyB64 = keyProvider.exportAgreementPublicKeyB64(),
                 )
                 when (remoteResult) {
                     is RenderApiResult.Ok -> {
@@ -315,8 +320,10 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                         )
                         when (localResult) {
                             is CircleOpResult.Ok -> {
-                                saveEncryptedRenderSession(session.sessionToken)
+                                saveEncryptedRenderSession(session.sessionToken, session.userId, session.deviceId)
                                 renderSessionToken = session.sessionToken
+                                renderRemoteUserId = session.userId
+                                renderRemoteDeviceId = session.deviceId
                                 _uiState.value = _uiState.value.copy(
                                     isOnboarded = true,
                                     currentUser = localResult.value,
@@ -328,6 +335,9 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                                     snackbarMessage = "Joined circle via Render relay. Keys locked on device.",
                                 )
                                 openRenderWakeupSocket(session.sessionToken)
+                                syncRenderMembers(showFeedback = false)
+                                syncRenderConversations()
+                                syncRenderDevices()
                                 refreshInspector()
                             }
                             is CircleOpResult.Err -> {
@@ -389,6 +399,21 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
     // Navigation
     fun selectTab(tab: AppTab) {
         _uiState.value = _uiState.value.copy(selectedTab = tab, activeConversationId = null)
+        val token = renderSessionToken
+        if (!token.isNullOrBlank()) {
+            if (!_uiState.value.renderWsAuthenticated) {
+                openRenderWakeupSocket(token)
+            }
+            when (tab) {
+                AppTab.CIRCLE -> syncRenderMembers(showFeedback = false)
+                AppTab.MESSAGES -> {
+                    syncRenderConversations()
+                    syncRenderPending()
+                }
+                AppTab.VAULT -> syncRenderDevices()
+                AppTab.FEED -> Unit
+            }
+        }
     }
 
     fun openConversation(conversationId: String) {
@@ -398,6 +423,9 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
         )
         viewModelScope.launch {
             repository.markConversationRead(conversationId)
+            if (!renderSessionToken.isNullOrBlank()) {
+                syncRenderPending()
+            }
         }
     }
 
@@ -407,12 +435,27 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
 
     fun openDirectChatWith(member: UserProfileUi) {
         viewModelScope.launch {
-            val convId = repository.openOrCreateDirectConversation(member.userId, member.username)
+            val convId = repository.openOrCreateDirectConversation(
+                peerUserId = member.userId,
+                peerName = member.username,
+                myRemoteUserId = renderRemoteUserId,
+            )
             if (convId.isNotBlank()) {
                 _uiState.value = _uiState.value.copy(
                     selectedTab = AppTab.MESSAGES,
                     activeConversationId = convId,
                 )
+                val token = renderSessionToken
+                val myId = renderRemoteUserId
+                if (!token.isNullOrBlank() && !myId.isNullOrBlank()) {
+                    renderClient.ensureConversation(
+                        sessionToken = token,
+                        conversationId = convId,
+                        title = "",
+                        isGroup = false,
+                        memberUserIds = listOf(myId, member.userId),
+                    )
+                }
             }
         }
     }
@@ -466,7 +509,7 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             when (val res = repository.sendMessage(conversationId, text, messageType = "TEXT")) {
                 is CircleOpResult.Ok -> {
-                    showMessage("Queued on ephemeral relay as ciphertext (7-day TTL).")
+                    relayMessageToRender(conversationId, res.value, "TEXT", mediaId = null)
                     refreshInspector()
                 }
                 is CircleOpResult.Err -> showMessage(res.message)
@@ -478,7 +521,7 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             when (val res = repository.sendMessage(conversationId, caption, messageType = "PHOTO_FILE", mediaUri = uri)) {
                 is CircleOpResult.Ok -> {
-                    showMessage("Photo encrypted with random 256-bit CEK before relay.")
+                    relayMessageToRender(conversationId, res.value, "PHOTO_FILE", mediaId = null)
                     refreshInspector()
                 }
                 is CircleOpResult.Err -> showMessage(res.message)
@@ -490,11 +533,107 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             when (val res = repository.sendMessage(conversationId, "", messageType = "VOICE_NOTE", durationSec = durationSec)) {
                 is CircleOpResult.Ok -> {
-                    showMessage("Voice note encrypted and queued on relay.")
+                    relayMessageToRender(conversationId, res.value, "VOICE_NOTE", mediaId = null)
                     refreshInspector()
                 }
                 is CircleOpResult.Err -> showMessage(res.message)
             }
+        }
+    }
+
+    private suspend fun relayMessageToRender(
+        conversationId: String,
+        messageId: String,
+        messageType: String,
+        mediaId: String?,
+    ) {
+        val token = renderSessionToken
+        val myRemoteId = renderRemoteUserId
+        if (token.isNullOrBlank() || myRemoteId.isNullOrBlank()) {
+            repository.updateMessageRelayStatus(messageId, "LOCAL_ONLY")
+            showMessage("Saved locally only — connect in Vault → Render Live Sync to send across phones.")
+            return
+        }
+        val conv = repository.getConversationById(conversationId) ?: return
+        val plaintext = repository.getMessagePlaintextById(messageId) ?: return
+        val currentLocalId = _uiState.value.currentUser?.userId
+        val memberIds = conv.memberUserIdsCsv.split(",").filter { it.isNotBlank() }
+        val remoteMembers = memberIds.map { if (it == currentLocalId) myRemoteId else it }.distinct()
+        val recipients = remoteMembers.filter { it != myRemoteId }
+        if (recipients.isEmpty()) {
+            repository.updateMessageRelayStatus(messageId, "LOCAL_ONLY")
+            return
+        }
+
+        // Ensure latest member agreement keys are fetched before encrypting
+        if (recipients.any { repository.getPeerAgreementKey(it).isNullOrBlank() }) {
+            when (val membersRes = renderClient.fetchMembers(token)) {
+                is RenderApiResult.Ok -> repository.syncRemoteMembers(membersRes.value, myRemoteId)
+                is RenderApiResult.Err -> {
+                    if (membersRes.httpCode == 401) {
+                        clearRenderSession("Session expired (free-tier relay may have restarted) — reconnect.")
+                        repository.updateMessageRelayStatus(messageId, "LOCAL_ONLY")
+                        showMessage("Render session expired after restart. Reconnect in Vault → Render Live Sync.")
+                        return
+                    }
+                }
+            }
+        }
+
+        // Idempotently ensure the conversation exists on Render (survives free-tier restarts)
+        val ensureRes = renderClient.ensureConversation(
+            sessionToken = token,
+            conversationId = conversationId,
+            title = if (conv.isGroup) conv.title else "",
+            isGroup = conv.isGroup,
+            memberUserIds = remoteMembers,
+        )
+        if (ensureRes is RenderApiResult.Err) {
+            if (ensureRes.httpCode == 401) {
+                clearRenderSession("Session expired (free-tier relay may have restarted) — reconnect.")
+            }
+            repository.updateMessageRelayStatus(messageId, "LOCAL_ONLY")
+            showMessage("Saved locally — could not reach relay: ${ensureRes.message}")
+            return
+        }
+
+        var sentCount = 0
+        for (recipientId in recipients) {
+            val encrypted = repository.encryptEnvelopeForRemotePeer(
+                peerUserId = recipientId,
+                conversationId = conversationId,
+                messageId = if (recipients.size > 1) "${messageId}__to_${recipientId}" else messageId,
+                plaintext = plaintext,
+            )
+            if (encrypted == null) continue
+            val (blob, signature) = encrypted
+            val remoteMsgId = if (recipients.size > 1) "${messageId}__to_${recipientId}" else messageId
+            val enqRes = renderClient.enqueueEnvelope(
+                sessionToken = token,
+                messageId = remoteMsgId,
+                conversationId = conversationId,
+                recipientUserIds = listOf(recipientId),
+                ciphertextB64 = blob.ciphertextB64,
+                ivB64 = blob.ivB64,
+                aad = blob.aad,
+                signatureB64 = signature,
+                messageType = messageType,
+                mediaId = mediaId,
+            )
+            if (enqRes is RenderApiResult.Ok) {
+                sentCount += 1
+            } else if (enqRes is RenderApiResult.Err && enqRes.httpCode == 401) {
+                clearRenderSession("Session expired (free-tier relay may have restarted) — reconnect.")
+                break
+            }
+        }
+
+        if (sentCount > 0) {
+            repository.updateMessageRelayStatus(messageId, "QUEUED_RELAY")
+            showMessage("Encrypted end-to-end & sent to $sentCount recipient(s) via Render relay.")
+        } else {
+            repository.updateMessageRelayStatus(messageId, "LOCAL_ONLY")
+            showMessage("Saved locally — recipient needs to update APK & reconnect to sync encryption keys.")
         }
     }
 
@@ -524,8 +663,27 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             when (val res = repository.createGroupConversation(name, memberIds)) {
                 is CircleOpResult.Ok -> {
-                    showMessage("Private group created.")
-                    openConversation(res.value)
+                    val convId = res.value
+                    val token = renderSessionToken
+                    val myRemoteId = renderRemoteUserId
+                    if (!token.isNullOrBlank() && !myRemoteId.isNullOrBlank()) {
+                        val allRemoteMembers = (memberIds + myRemoteId).distinct()
+                        val ensureRes = renderClient.ensureConversation(
+                            sessionToken = token,
+                            conversationId = convId,
+                            title = name.trim(),
+                            isGroup = true,
+                            memberUserIds = allRemoteMembers,
+                        )
+                        if (ensureRes is RenderApiResult.Ok) {
+                            showMessage("Private group created and synced with members.")
+                        } else {
+                            showMessage("Group created locally (relay sync pending).")
+                        }
+                    } else {
+                        showMessage("Private group created locally.")
+                    }
+                    openConversation(convId)
                 }
                 is CircleOpResult.Err -> showMessage(res.message)
             }
@@ -574,15 +732,37 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
 
     fun revokeInvite(inviteId: String) {
         viewModelScope.launch {
+            val tokenHash = repository.getInvitationTokenHash(inviteId)
             repository.revokeInvitation(inviteId)
-            showMessage("Invitation token revoked.")
+            val sessionToken = renderSessionToken
+            if (!sessionToken.isNullOrBlank() && !tokenHash.isNullOrBlank()) {
+                when (val res = renderClient.revokeInvitation(sessionToken, tokenHash)) {
+                    is RenderApiResult.Ok -> showMessage("Invitation token revoked locally & on Render relay.")
+                    is RenderApiResult.Err -> {
+                        if (res.httpCode == 401) {
+                            clearRenderSession("Session expired — reconnect in Vault.")
+                        }
+                        showMessage("Revoked locally (relay revoke failed: ${res.message}).")
+                    }
+                }
+            } else {
+                showMessage("Invitation token revoked.")
+            }
         }
     }
 
     fun revokeDevice(deviceId: String) {
         viewModelScope.launch {
             repository.revokeDevice(deviceId)
-            showMessage("Device session revoked.")
+            val sessionToken = renderSessionToken
+            if (!sessionToken.isNullOrBlank()) {
+                when (val res = renderClient.revokeDevice(sessionToken, deviceId)) {
+                    is RenderApiResult.Ok -> showMessage("Device session revoked locally & on Render relay.")
+                    is RenderApiResult.Err -> showMessage("Device revoked locally (relay: ${res.message}).")
+                }
+            } else {
+                showMessage("Device session revoked.")
+            }
         }
     }
 
@@ -661,13 +841,16 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                 username = current.username,
                 deviceLabel = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device",
                 publicKeyB64 = keyProvider.exportIdentityPublicKeyB64(),
+                agreementPublicKeyB64 = keyProvider.exportAgreementPublicKeyB64(),
                 bootstrapToken = bootstrapToken,
             )
             when (result) {
                 is RenderApiResult.Ok -> {
                     val token = result.value.sessionToken
-                    saveEncryptedRenderSession(token)
+                    saveEncryptedRenderSession(token, result.value.userId, result.value.deviceId)
                     renderSessionToken = token
+                    renderRemoteUserId = result.value.userId
+                    renderRemoteDeviceId = result.value.deviceId
                     _uiState.value = _uiState.value.copy(
                         renderConnecting = false,
                         renderOnline = true,
@@ -676,6 +859,9 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                     )
                     showMessage("Connected to Render relay as owner.")
                     openRenderWakeupSocket(token)
+                    syncRenderMembers(showFeedback = false)
+                    syncRenderConversations()
+                    syncRenderDevices()
                 }
                 is RenderApiResult.Err -> {
                     val friendly = when (result.httpCode) {
@@ -715,12 +901,15 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                 inviteToken = cleanInvite,
                 deviceLabel = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device",
                 publicKeyB64 = keyProvider.exportIdentityPublicKeyB64(),
+                agreementPublicKeyB64 = keyProvider.exportAgreementPublicKeyB64(),
             )
             when (result) {
                 is RenderApiResult.Ok -> {
                     val token = result.value.sessionToken
-                    saveEncryptedRenderSession(token)
+                    saveEncryptedRenderSession(token, result.value.userId, result.value.deviceId)
                     renderSessionToken = token
+                    renderRemoteUserId = result.value.userId
+                    renderRemoteDeviceId = result.value.deviceId
                     _uiState.value = _uiState.value.copy(
                         renderConnecting = false,
                         renderOnline = true,
@@ -729,6 +918,9 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                     )
                     showMessage("Connected to Render relay with invite.")
                     openRenderWakeupSocket(token)
+                    syncRenderMembers(showFeedback = false)
+                    syncRenderConversations()
+                    syncRenderDevices()
                 }
                 is RenderApiResult.Err -> {
                     val friendly = when (result.httpCode) {
@@ -754,12 +946,29 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.renderSyncing) return
         _uiState.value = _uiState.value.copy(
             renderSyncing = true,
-            renderStatusMessage = "Fetching pending encrypted envelopes…",
+            renderStatusMessage = "Syncing members & encrypted envelopes…",
         )
         viewModelScope.launch {
+            // Pull latest members first so sender ECDH agreement keys & signing keys are present
+            when (val membersRes = renderClient.fetchMembers(token)) {
+                is RenderApiResult.Ok -> repository.syncRemoteMembers(membersRes.value, renderRemoteUserId)
+                is RenderApiResult.Err -> {
+                    if (membersRes.httpCode == 401) {
+                        clearRenderSession("Session expired (free-tier relay may have restarted) — reconnect.")
+                        showMessage("Relay session expired after restart. Reconnect to sync.")
+                        return@launch
+                    }
+                }
+            }
+            when (val convRes = renderClient.fetchConversations(token)) {
+                is RenderApiResult.Ok -> repository.syncRemoteConversations(convRes.value, renderRemoteUserId)
+                is RenderApiResult.Err -> Unit
+            }
+
             when (val res = renderClient.fetchPending(token)) {
                 is RenderApiResult.Ok -> {
                     var acked = 0
+                    var pendingDecrypt = 0
                     for (env in res.value) {
                         val persistedLocally = repository.persistIncomingRelayEnvelope(env)
                         if (persistedLocally) {
@@ -767,6 +976,8 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                             if (ackRes is RenderApiResult.Ok && ackRes.value) {
                                 acked += 1
                             }
+                        } else {
+                            pendingDecrypt += 1
                         }
                     }
                     val health = renderClient.checkHealth()
@@ -774,16 +985,15 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                         renderSyncing = false,
                         renderOnline = health.isOnline,
                         renderQueuedCount = health.queuedEnvelopes,
-                        renderStatusMessage = if (res.value.isEmpty()) {
-                            "Synced · 0 pending envelopes on relay"
-                        } else {
-                            "Saved ${res.value.size} locally · purged $acked from relay"
+                        renderStatusMessage = when {
+                            res.value.isEmpty() -> "Synced · 0 pending envelopes on relay"
+                            pendingDecrypt > 0 -> "Decrypted $acked · $pendingDecrypt awaiting sender key"
+                            else -> "Decrypted & saved ${res.value.size} · purged $acked from relay"
                         },
                     )
-                    showMessage(
-                        if (res.value.isEmpty()) "Already up to date with Render relay."
-                        else "Synced ${res.value.size} encrypted envelope(s) and acknowledged deletion."
-                    )
+                    if (res.value.isNotEmpty()) {
+                        showMessage("Received $acked encrypted message(s) and purged them from relay.")
+                    }
                     refreshInspector()
                 }
                 is RenderApiResult.Err -> {
@@ -796,6 +1006,69 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                             renderStatusMessage = "Sync failed: ${res.message}",
                         )
                         showMessage("Sync failed: ${res.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    fun syncRenderMembers(showFeedback: Boolean = true) {
+        val token = renderSessionToken
+        if (token.isNullOrBlank()) {
+            if (showFeedback) {
+                showMessage("Connect in Vault → Render Live Sync first to see other circle members.")
+            }
+            return
+        }
+        viewModelScope.launch {
+            when (val res = renderClient.fetchMembers(token)) {
+                is RenderApiResult.Ok -> {
+                    val count = repository.syncRemoteMembers(res.value, renderRemoteUserId)
+                    if (showFeedback) {
+                        showMessage(
+                            if (count == 0) "No other members registered on the relay yet."
+                            else "Synced $count circle member(s) from Render relay."
+                        )
+                    }
+                }
+                is RenderApiResult.Err -> {
+                    if (res.httpCode == 401) {
+                        clearRenderSession("Session expired (free-tier relay may have restarted) — reconnect.")
+                        if (showFeedback) {
+                            showMessage("Relay session expired after restart. Reconnect in Vault → Render Live Sync.")
+                        }
+                    } else if (res.httpCode == 404 && showFeedback) {
+                        showMessage("Push updated relayServer.ts to GitHub so Render activates /v1/members.")
+                    } else if (showFeedback) {
+                        showMessage("Could not refresh members: ${res.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    fun syncRenderConversations() {
+        val token = renderSessionToken ?: return
+        viewModelScope.launch {
+            when (val res = renderClient.fetchConversations(token)) {
+                is RenderApiResult.Ok -> repository.syncRemoteConversations(res.value, renderRemoteUserId)
+                is RenderApiResult.Err -> {
+                    if (res.httpCode == 401) {
+                        clearRenderSession("Session expired (free-tier relay may have restarted) — reconnect.")
+                    }
+                }
+            }
+        }
+    }
+
+    fun syncRenderDevices() {
+        val token = renderSessionToken ?: return
+        viewModelScope.launch {
+            when (val res = renderClient.fetchDevices(token)) {
+                is RenderApiResult.Ok -> repository.syncRemoteDevices(res.value, renderRemoteDeviceId)
+                is RenderApiResult.Err -> {
+                    if (res.httpCode == 401) {
+                        clearRenderSession("Session expired (free-tier relay may have restarted) — reconnect.")
                     }
                 }
             }
@@ -818,11 +1091,25 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
                         renderWsAuthenticated = true,
                         renderStatusMessage = "WebSocket live · ready for instant wakeup",
                     )
+                    syncRenderMembers(showFeedback = false)
+                    syncRenderConversations()
+                    syncRenderDevices()
+                    syncRenderPending()
                 }
             },
             onWakeup = {
                 viewModelScope.launch {
                     syncRenderPending()
+                }
+            },
+            onMembersUpdated = {
+                viewModelScope.launch {
+                    syncRenderMembers(showFeedback = false)
+                }
+            },
+            onConversationsUpdated = {
+                viewModelScope.launch {
+                    syncRenderConversations()
                 }
             },
             onDisconnected = { reason ->
@@ -836,18 +1123,30 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
-    private fun saveEncryptedRenderSession(token: String) {
+    private fun saveEncryptedRenderSession(
+        token: String,
+        remoteUserId: String? = null,
+        remoteDeviceId: String? = null,
+    ) {
         runCatching {
             val blob = keyProvider.encryptLocalField(token, "v1|render-session")
-            renderPrefs.edit()
+            val editor = renderPrefs.edit()
                 .putString(KEY_SESSION_CT, blob.ciphertextB64)
                 .putString(KEY_SESSION_IV, blob.ivB64)
                 .putString(KEY_SESSION_AAD, blob.aad)
-                .apply()
+            if (!remoteUserId.isNullOrBlank()) {
+                editor.putString(KEY_REMOTE_USER_ID, remoteUserId)
+            }
+            if (!remoteDeviceId.isNullOrBlank()) {
+                editor.putString(KEY_REMOTE_DEVICE_ID, remoteDeviceId)
+            }
+            editor.apply()
         }
     }
 
     private fun restoreEncryptedRenderSession(): String? {
+        renderRemoteUserId = renderPrefs.getString(KEY_REMOTE_USER_ID, null)
+        renderRemoteDeviceId = renderPrefs.getString(KEY_REMOTE_DEVICE_ID, null)
         val ct = renderPrefs.getString(KEY_SESSION_CT, null) ?: return null
         val iv = renderPrefs.getString(KEY_SESSION_IV, null) ?: return null
         val aad = renderPrefs.getString(KEY_SESSION_AAD, null) ?: return null
@@ -858,6 +1157,8 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun clearRenderSession(statusMessage: String) {
         renderSessionToken = null
+        renderRemoteUserId = null
+        renderRemoteDeviceId = null
         renderPrefs.edit().clear().apply()
         _uiState.value = _uiState.value.copy(
             renderSyncing = false,
@@ -871,7 +1172,12 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
     fun wipeAllLocalData() {
         renderClient.disconnectWakeupSocket()
         renderSessionToken = null
+        renderRemoteUserId = null
+        renderRemoteDeviceId = null
         renderPrefs.edit().clear().apply()
+        getApplication<Application>()
+            .getSharedPreferences("circle_peer_keys", Context.MODE_PRIVATE)
+            .edit().clear().apply()
         viewModelScope.launch {
             repository.wipeEntireLocalVault()
             _uiState.value = CircleUiState(

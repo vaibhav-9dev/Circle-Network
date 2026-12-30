@@ -51,6 +51,7 @@ interface DeviceRecord {
   deviceLabel: string;
   platform: string;
   publicKeyB64: string;
+  agreementPublicKeyB64: string;
   fingerprint: string;
   revoked: boolean;
   lastActiveMs: number;
@@ -77,6 +78,7 @@ interface InviteRecord {
 
 interface ConversationRecord {
   conversationId: string;
+  title: string;
   isGroup: boolean;
   memberUserIds: Set<string>;
   mlsEpoch: number;
@@ -205,6 +207,30 @@ function notifyUserWakeup(userId: string): void {
   }
 }
 
+function notifyAllMembersUpdated(): void {
+  const payload = JSON.stringify({ type: 'members_updated' });
+  for (const userSockets of socketsByUser.values()) {
+    for (const ws of userSockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(payload);
+      }
+    }
+  }
+}
+
+function notifyUsersConversationsUpdated(userIds: Iterable<string>): void {
+  const payload = JSON.stringify({ type: 'conversations_updated' });
+  for (const userId of userIds) {
+    const userSockets = socketsByUser.get(userId);
+    if (!userSockets) continue;
+    for (const ws of userSockets) {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(payload);
+      }
+    }
+  }
+}
+
 function resolveSessionToken(rawToken: string): SessionRecord | null {
   const now = Date.now();
   const tokenHash = sha256Hex(rawToken);
@@ -294,6 +320,7 @@ const BootstrapOwnerSchema = z.object({
   deviceLabel: z.string().trim().min(1).max(40).default('Android Device'),
   platform: z.string().trim().min(1).max(32).default('android'),
   publicKeyB64: z.string().min(16).max(2048),
+  agreementPublicKeyB64: z.string().max(2048).optional().default(''),
   bootstrapToken: z.string().max(256).optional(),
 });
 
@@ -303,14 +330,20 @@ const RedeemInviteSchema = z.object({
   deviceLabel: z.string().trim().min(1).max(40).default('Mobile Device'),
   platform: z.string().trim().min(1).max(32).default('android'),
   publicKeyB64: z.string().min(16).max(2048),
+  agreementPublicKeyB64: z.string().max(2048).optional().default(''),
 });
 
 const CreateInviteSchema = z.object({
   ttlHours: z.number().int().min(1).max(168).default(24),
 });
 
+const RevokeInviteSchema = z.object({
+  tokenHashHex: z.string().trim().regex(/^[a-fA-F0-9]{64}$/),
+});
+
 const CreateConversationSchema = z.object({
-  conversationId: z.string().trim().min(4).max(64).optional(),
+  conversationId: z.string().trim().min(4).max(96).optional(),
+  title: z.string().trim().max(80).optional().default(''),
   isGroup: z.boolean(),
   memberUserIds: z.array(z.string().min(4).max(64)).min(1).max(64),
 });
@@ -389,6 +422,7 @@ app.post('/v1/auth/bootstrap-owner', (req: Request, res: Response) => {
     deviceLabel: parsed.data.deviceLabel,
     platform: parsed.data.platform,
     publicKeyB64: parsed.data.publicKeyB64,
+    agreementPublicKeyB64: parsed.data.agreementPublicKeyB64,
     fingerprint,
     revoked: false,
     lastActiveMs: now,
@@ -396,8 +430,9 @@ app.post('/v1/auth/bootstrap-owner', (req: Request, res: Response) => {
   ownerClaimed = true;
 
   const sessionToken = createSession(userId, deviceId, now);
+  notifyAllMembersUpdated();
   logAudit('OWNER_BOOTSTRAP', userId, deviceId, 0, 'OK', now);
-  res.status(201).json({ userId, deviceId, role: 'OWNER', fingerprint, sessionToken });
+  res.status(201).json({ userId, deviceId, role: 'OWNER', username: parsed.data.username, fingerprint, sessionToken });
 });
 
 // Owner-only single-use expiring invitation token generation
@@ -471,6 +506,7 @@ app.post('/v1/auth/redeem-invite', (req: Request, res: Response) => {
     deviceLabel: parsed.data.deviceLabel,
     platform: parsed.data.platform,
     publicKeyB64: parsed.data.publicKeyB64,
+    agreementPublicKeyB64: parsed.data.agreementPublicKeyB64,
     fingerprint,
     revoked: false,
     lastActiveMs: now,
@@ -478,11 +514,95 @@ app.post('/v1/auth/redeem-invite', (req: Request, res: Response) => {
   invite.usedByUserId = userId;
 
   const sessionToken = createSession(userId, deviceId, now);
+  notifyAllMembersUpdated();
   logAudit('INVITE_REDEEMED', userId, invite.inviteId, 0, 'SINGLE_USE_LOCKED', now);
-  res.status(201).json({ userId, deviceId, role: 'MEMBER', fingerprint, sessionToken });
+  res.status(201).json({ userId, deviceId, role: 'MEMBER', username: parsed.data.username, fingerprint, sessionToken });
 });
 
-// Create private conversation / group membership entry
+// Owner-only invite revocation by SHA-256 token hash (token never resent after creation)
+app.post('/v1/invitations/revoke', requireAuth, (req: AuthedRequest, res: Response) => {
+  if (req.role !== 'OWNER') {
+    res.status(403).json({ error: 'Only the circle owner can revoke invitations' });
+    return;
+  }
+  const parsed = RevokeInviteSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid invitation hash' });
+    return;
+  }
+  const hash = parsed.data.tokenHashHex.toLowerCase();
+  const invite = invitationsByHash.get(hash);
+  if (!invite) {
+    res.status(200).json({ revoked: false });
+    return;
+  }
+  invite.revoked = true;
+  logAudit('INVITE_REVOKED', req.userId!, invite.inviteId, 0, 'REVOKED');
+  res.json({ revoked: true, inviteId: invite.inviteId });
+});
+
+// Authenticated member directory (public identity & ECDH agreement metadata only — never private keys)
+app.get('/v1/members', requireAuth, (_req: AuthedRequest, res: Response) => {
+  const list = [];
+  for (const user of users.values()) {
+    let activeDevice: DeviceRecord | null = null;
+    for (const dev of devices.values()) {
+      if (dev.userId === user.userId && !dev.revoked) {
+        activeDevice = dev;
+        break;
+      }
+    }
+    list.push({
+      userId: user.userId,
+      username: user.username,
+      role: user.role,
+      fingerprint: activeDevice?.fingerprint ?? '',
+      publicKeyB64: activeDevice?.publicKeyB64 ?? '',
+      agreementPublicKeyB64: activeDevice?.agreementPublicKeyB64 ?? '',
+      joinedAtMs: user.createdAtMs,
+    });
+  }
+  res.json({ members: list });
+});
+
+// Authenticated device listing (self devices, or all devices for OWNER)
+app.get('/v1/devices', requireAuth, (req: AuthedRequest, res: Response) => {
+  const list = [];
+  for (const dev of devices.values()) {
+    if (req.role === 'OWNER' || dev.userId === req.userId) {
+      list.push({
+        deviceId: dev.deviceId,
+        userId: dev.userId,
+        deviceLabel: dev.deviceLabel,
+        platform: dev.platform,
+        fingerprint: dev.fingerprint,
+        revoked: dev.revoked,
+        lastActiveMs: dev.lastActiveMs,
+      });
+    }
+  }
+  res.json({ devices: list });
+});
+
+// Authenticated conversation listing (groups & DMs containing req.userId)
+app.get('/v1/conversations', requireAuth, (req: AuthedRequest, res: Response) => {
+  const list = [];
+  for (const conv of conversations.values()) {
+    if (conv.memberUserIds.has(req.userId!)) {
+      list.push({
+        conversationId: conv.conversationId,
+        title: conv.title,
+        isGroup: conv.isGroup,
+        memberUserIds: Array.from(conv.memberUserIds),
+        mlsEpoch: conv.mlsEpoch,
+        createdAtMs: conv.createdAtMs,
+      });
+    }
+  }
+  res.json({ conversations: list });
+});
+
+// Create private conversation / group membership entry (idempotent for existing members)
 app.post('/v1/conversations', requireAuth, (req: AuthedRequest, res: Response) => {
   const parsed = CreateConversationSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -498,20 +618,41 @@ app.post('/v1/conversations', requireAuth, (req: AuthedRequest, res: Response) =
   }
   const conversationId =
     parsed.data.conversationId ?? `conv_${parsed.data.isGroup ? 'grp' : 'dm'}_${crypto.randomBytes(6).toString('hex')}`;
-  if (conversations.has(conversationId)) {
-    res.status(409).json({ error: 'Conversation already exists' });
+  const existing = conversations.get(conversationId);
+  if (existing) {
+    if (!existing.memberUserIds.has(req.userId!)) {
+      res.status(403).json({ error: 'Not a member of this conversation' });
+      return;
+    }
+    res.status(200).json({
+      conversationId: existing.conversationId,
+      title: existing.title,
+      isGroup: existing.isGroup,
+      memberUserIds: Array.from(existing.memberUserIds),
+      memberCount: existing.memberUserIds.size,
+      existing: true,
+    });
     return;
   }
   const now = Date.now();
   conversations.set(conversationId, {
     conversationId,
+    title: parsed.data.title,
     isGroup: parsed.data.isGroup,
     memberUserIds: allMembers,
     mlsEpoch: 1,
     createdAtMs: now,
   });
+  notifyUsersConversationsUpdated(allMembers);
   logAudit('CONVERSATION_CREATED', req.userId!, conversationId, 0, `MEMBERS_${allMembers.size}`, now);
-  res.status(201).json({ conversationId, memberCount: allMembers.size });
+  res.status(201).json({
+    conversationId,
+    title: parsed.data.title,
+    isGroup: parsed.data.isGroup,
+    memberUserIds: Array.from(allMembers),
+    memberCount: allMembers.size,
+    existing: false,
+  });
 });
 
 // Revoke a device belonging to the authenticated user (or any member if OWNER)

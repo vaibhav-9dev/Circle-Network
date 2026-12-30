@@ -3,6 +3,7 @@ package com.example.data
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import com.example.crypto.AesGcmCipher
 import com.example.crypto.AuthenticatedEnvelopeSignalBoundary
 import com.example.crypto.EncryptedBlob
 import com.example.crypto.HkdfSha256
@@ -15,6 +16,9 @@ import com.example.relay.EphemeralRelayEngine
 import com.example.relay.GenericPushNotification
 import com.example.relay.RelayEnvelope
 import com.example.relay.RelayResult
+import com.example.relay.RemoteCircleMemberDto
+import com.example.relay.RemoteConversationDto
+import com.example.relay.RemoteDeviceDto
 import com.example.relay.RemoteRelayEnvelopeDto
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -44,6 +48,28 @@ class CircleRepository(
 ) {
     private val signalBoundary = AuthenticatedEnvelopeSignalBoundary(keyProvider)
     private val mlsBoundary = SenderKeyMlsBoundary()
+    private val peerKeyPrefs = appContext?.getSharedPreferences("circle_peer_keys", Context.MODE_PRIVATE)
+    private val peerAgreementKeys = mutableMapOf<String, String>()
+
+    init {
+        peerKeyPrefs?.all?.forEach { (k, v) ->
+            if (v is String && v.isNotBlank()) peerAgreementKeys[k] = v
+        }
+    }
+
+    private fun savePeerAgreementKey(userId: String, agreementKeyB64: String) {
+        if (agreementKeyB64.isBlank()) return
+        peerAgreementKeys[userId] = agreementKeyB64
+        peerKeyPrefs?.edit()?.putString(userId, agreementKeyB64)?.apply()
+    }
+
+    fun getPeerAgreementKey(userId: String): String? =
+        peerAgreementKeys[userId] ?: peerKeyPrefs?.getString(userId, null)
+
+    fun deterministicDmId(userIdA: String, userIdB: String): String {
+        val sorted = listOf(userIdA, userIdB).sorted()
+        return "conv_dm_${sorted[0]}_${sorted[1]}"
+    }
 
     private val _relayVersion = MutableStateFlow(0L)
     val relayVersion: StateFlow<Long> = _relayVersion.asStateFlow()
@@ -471,6 +497,166 @@ class CircleRepository(
             CircleOpResult.Ok(entity.toUi())
         }
 
+    /**
+     * Inserts or updates remote circle members fetched from the Render relay into local Room SQLite.
+     * Skips the current local user (matched by remote userId or username) so you never duplicate yourself.
+     */
+    suspend fun syncRemoteMembers(
+        remoteMembers: List<RemoteCircleMemberDto>,
+        myRemoteUserId: String?,
+    ): Int = withContext(Dispatchers.IO) {
+        val current = dao.getCurrentUser()
+        var synced = 0
+        for (member in remoteMembers) {
+            val isSelf = (myRemoteUserId != null && member.userId == myRemoteUserId) ||
+                (current != null && (member.userId == current.userId || member.username.equals(current.username, ignoreCase = true)))
+            if (isSelf) continue
+
+            val existing = dao.getUserById(member.userId)
+            val bioText = if (member.role == "OWNER") "Circle owner" else "Circle member"
+            val bioBlob = keyProvider.encryptLocalField(bioText, "v1|bio|${member.userId}")
+            val fp = member.fingerprint.ifBlank {
+                if (member.publicKeyB64.isNotBlank()) keyProvider.computeKeyFingerprint(member.publicKeyB64) else "PENDING"
+            }
+            dao.upsertUser(
+                UserEntity(
+                    userId = member.userId,
+                    username = member.username,
+                    bioCiphertextB64 = bioBlob.ciphertextB64,
+                    bioIvB64 = bioBlob.ivB64,
+                    bioAad = bioBlob.aad,
+                    role = member.role.ifBlank { "MEMBER" },
+                    publicKeyB64 = member.publicKeyB64,
+                    fingerprint = fp,
+                    isVerified = existing?.isVerified ?: false,
+                    isCurrentUser = false,
+                    avatarDrawableKey = "initials",
+                    joinedAtMs = member.joinedAtMs,
+                )
+            )
+            savePeerAgreementKey(member.userId, member.agreementPublicKeyB64)
+            synced += 1
+        }
+        if (synced > 0) {
+            relayEngine.auditLogger.log(
+                eventType = "REMOTE_MEMBERS_SYNCED",
+                actorId = current?.userId ?: "device",
+                targetId = "count:$synced",
+                outcome = "OK",
+            )
+            _relayVersion.value += 1
+        }
+        synced
+    }
+
+    suspend fun syncRemoteConversations(
+        remoteConversations: List<RemoteConversationDto>,
+        myRemoteUserId: String?,
+    ): Int = withContext(Dispatchers.IO) {
+        val current = dao.getCurrentUser()
+        val myId = myRemoteUserId ?: current?.userId
+        var synced = 0
+        for (conv in remoteConversations) {
+            val existing = dao.getConversationById(conv.conversationId)
+            val resolvedTitle = conv.title.ifBlank {
+                if (conv.isGroup) {
+                    "Circle group"
+                } else {
+                    val peerId = conv.memberUserIds.firstOrNull { it != myId }
+                    peerId?.let { dao.getUserById(it)?.username } ?: "Direct chat"
+                }
+            }
+            val membersCsv = conv.memberUserIds.distinct().joinToString(",")
+            dao.upsertConversation(
+                ConversationEntity(
+                    conversationId = conv.conversationId,
+                    title = existing?.title?.ifBlank { resolvedTitle } ?: resolvedTitle,
+                    isGroup = conv.isGroup,
+                    memberUserIdsCsv = membersCsv,
+                    mlsEpoch = conv.mlsEpoch,
+                    unreadCount = existing?.unreadCount ?: 0,
+                    updatedAtMs = existing?.updatedAtMs ?: conv.createdAtMs,
+                )
+            )
+            relayEngine.registerConversationMembers(conv.conversationId, conv.memberUserIds.toSet())
+            synced += 1
+        }
+        if (synced > 0) _relayVersion.value += 1
+        synced
+    }
+
+    suspend fun syncRemoteDevices(
+        remoteDevices: List<RemoteDeviceDto>,
+        myRemoteDeviceId: String?,
+    ): Int = withContext(Dispatchers.IO) {
+        val current = dao.getCurrentUser() ?: return@withContext 0
+        var synced = 0
+        for (dev in remoteDevices) {
+            val isMine = myRemoteDeviceId != null && dev.deviceId == myRemoteDeviceId
+            dao.upsertDevice(
+                DeviceEntity(
+                    deviceId = dev.deviceId,
+                    userId = dev.userId,
+                    deviceName = dev.deviceLabel,
+                    platform = dev.platform,
+                    publicKeyFingerprint = dev.fingerprint,
+                    isCurrentDevice = isMine,
+                    isRevoked = dev.revoked,
+                    lastActiveMs = dev.lastActiveMs,
+                )
+            )
+            synced += 1
+        }
+        synced
+    }
+
+    suspend fun getInvitationTokenHash(inviteId: String): String? = withContext(Dispatchers.IO) {
+        dao.getInvitationById(inviteId)?.tokenHashHex
+    }
+
+    suspend fun updateMessageRelayStatus(messageId: String, status: String) = withContext(Dispatchers.IO) {
+        dao.updateMessageRelayStatus(messageId, status)
+        _relayVersion.value += 1
+    }
+
+    suspend fun getConversationById(conversationId: String): ConversationEntity? =
+        withContext(Dispatchers.IO) { dao.getConversationById(conversationId) }
+
+    suspend fun getMessagePlaintextById(messageId: String): String? = withContext(Dispatchers.IO) {
+        val row = dao.getAllMessagesSnapshot().firstOrNull { it.messageId == messageId } ?: return@withContext null
+        safeDecrypt(row.bodyCiphertextB64, row.bodyIvB64, row.bodyAad)
+    }
+
+    /**
+     * Encrypts a message specifically for a remote recipient using persistent ECDH P-256 +
+     * HKDF-SHA256 + AES-256-GCM + ECDSA signature. Returns null if the peer's agreement key
+     * has not been synced yet.
+     */
+    fun encryptEnvelopeForRemotePeer(
+        peerUserId: String,
+        conversationId: String,
+        messageId: String,
+        plaintext: String,
+    ): Pair<EncryptedBlob, String>? {
+        val peerAgreementKey = getPeerAgreementKey(peerUserId) ?: return null
+        return runCatching {
+            val sharedKey = keyProvider.deriveSharedKey(
+                peerPublicKeyB64 = peerAgreementKey,
+                contextInfo = "circle-e2ee-v1|$conversationId",
+            )
+            val aad = "v1|relay|$messageId|$conversationId"
+            val blob = AesGcmCipher.encrypt(
+                key = sharedKey,
+                plaintext = plaintext.toByteArray(Charsets.UTF_8),
+                aad = aad,
+            )
+            val signature = keyProvider.signBytes(
+                "${blob.ciphertextB64}|${blob.ivB64}|${blob.aad}".toByteArray(Charsets.UTF_8)
+            )
+            Pair(blob, signature)
+        }.getOrNull()
+    }
+
     suspend fun revokeInvitation(inviteId: String) = withContext(Dispatchers.IO) {
         val current = dao.getCurrentUser() ?: return@withContext
         if (current.role != "OWNER") return@withContext
@@ -795,18 +981,57 @@ class CircleRepository(
     }
 
     /**
-     * Persists a fetched Render relay envelope into local encrypted Room SQLite.
-     * Returns true ONLY after the local database write succeeds, so callers never
-     * acknowledge/delete a message from the server before durable on-device storage.
+     * Decrypts, verifies signature, and persists a fetched Render relay envelope into local
+     * encrypted Room SQLite.
+     *
+     * Returns true ONLY after the message is successfully decrypted and written to local storage,
+     * so callers NEVER acknowledge/delete an envelope from Render before durable storage.
      */
     suspend fun persistIncomingRelayEnvelope(env: RemoteRelayEnvelopeDto): Boolean =
         withContext(Dispatchers.IO) {
+            val senderAgreementKey = getPeerAgreementKey(env.senderUserId)
+                ?: return@withContext false
+
+            val senderEntity = dao.getUserById(env.senderUserId)
+            val signedPayload = "${env.ciphertextB64}|${env.ivB64}|${env.aad}".toByteArray(Charsets.UTF_8)
+            if (senderEntity != null && senderEntity.publicKeyB64.isNotBlank() && env.signatureB64.isNotBlank()) {
+                val validSig = keyProvider.verifySignature(
+                    publicKeyB64 = senderEntity.publicKeyB64,
+                    data = signedPayload,
+                    signatureB64 = env.signatureB64,
+                )
+                if (!validSig) {
+                    relayEngine.auditLogger.log(
+                        eventType = "REMOTE_SIG_INVALID",
+                        actorId = env.senderUserId,
+                        targetId = env.messageId,
+                        outcome = "REJECTED",
+                    )
+                    return@withContext false
+                }
+            }
+
+            val decryptedText = runCatching {
+                val sharedKey = keyProvider.deriveSharedKey(
+                    peerPublicKeyB64 = senderAgreementKey,
+                    contextInfo = "circle-e2ee-v1|${env.conversationId}",
+                )
+                AesGcmCipher.decrypt(
+                    key = sharedKey,
+                    blob = EncryptedBlob(
+                        ciphertextB64 = env.ciphertextB64,
+                        ivB64 = env.ivB64,
+                        aad = env.aad,
+                    ),
+                ).toString(Charsets.UTF_8)
+            }.getOrNull() ?: return@withContext false
+
+            val canonicalMessageId = env.messageId.substringBefore("__to_")
             runCatching {
                 val now = System.currentTimeMillis()
                 val existingConv = dao.getConversationById(env.conversationId)
                 if (existingConv == null) {
-                    val peer = dao.getUserById(env.senderUserId)
-                    val title = peer?.username ?: "Relay chat"
+                    val title = senderEntity?.username ?: "Direct chat"
                     val current = dao.getCurrentUser()
                     val membersCsv = listOfNotNull(current?.userId, env.senderUserId)
                         .distinct()
@@ -825,15 +1050,14 @@ class CircleRepository(
                     dao.touchConversation(env.conversationId, now, delta = 1)
                 }
 
-                // Store the encrypted envelope payload protected by Android Keystore AES-256-GCM.
-                val displayText = "[Encrypted relay envelope ${env.messageId.takeLast(6)}] ct:${env.ciphertextB64.take(24)}…"
+                // Re-encrypt decrypted plaintext with this device's AndroidKeyStore AES-256-GCM key
                 val localBlob = keyProvider.encryptLocalField(
-                    displayText,
-                    "v1|local-msg|${env.messageId}|${env.conversationId}",
+                    decryptedText,
+                    "v1|local-msg|$canonicalMessageId|${env.conversationId}",
                 )
                 dao.upsertMessage(
                     LocalMessageEntity(
-                        messageId = env.messageId,
+                        messageId = canonicalMessageId,
                         conversationId = env.conversationId,
                         senderId = env.senderUserId,
                         bodyCiphertextB64 = localBlob.ciphertextB64,
@@ -848,9 +1072,9 @@ class CircleRepository(
                     )
                 )
                 relayEngine.auditLogger.log(
-                    eventType = "REMOTE_SYNC_PERSISTED",
+                    eventType = "REMOTE_E2EE_PERSISTED",
                     actorId = env.senderUserId,
-                    targetId = env.messageId,
+                    targetId = canonicalMessageId,
                     payloadBytes = env.ciphertextB64.length,
                     outcome = "STORED_BEFORE_ACK",
                     timestampMs = now,
@@ -884,10 +1108,15 @@ class CircleRepository(
             CircleOpResult.Ok(convId)
         }
 
-    suspend fun openOrCreateDirectConversation(peerUserId: String, peerName: String): String =
+    suspend fun openOrCreateDirectConversation(
+        peerUserId: String,
+        peerName: String,
+        myRemoteUserId: String? = null,
+    ): String =
         withContext(Dispatchers.IO) {
             val current = dao.getCurrentUser() ?: return@withContext ""
-            val convId = "conv_dm_$peerUserId"
+            val myId = myRemoteUserId ?: current.userId
+            val convId = deterministicDmId(myId, peerUserId)
             val existing = dao.getConversationById(convId)
             if (existing == null) {
                 dao.upsertConversation(
@@ -895,11 +1124,11 @@ class CircleRepository(
                         conversationId = convId,
                         title = peerName,
                         isGroup = false,
-                        memberUserIdsCsv = "${current.userId},$peerUserId",
+                        memberUserIdsCsv = listOf(myId, peerUserId).distinct().joinToString(","),
                         updatedAtMs = System.currentTimeMillis(),
                     )
                 )
-                relayEngine.registerConversationMembers(convId, setOf(current.userId, peerUserId))
+                relayEngine.registerConversationMembers(convId, setOf(myId, peerUserId))
             }
             dao.clearConversationUnread(convId)
             convId

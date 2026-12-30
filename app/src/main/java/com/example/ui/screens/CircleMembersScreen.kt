@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material.icons.outlined.VpnKeyOff
 import androidx.compose.material3.AlertDialog
@@ -77,6 +78,7 @@ fun CircleMembersScreen(
     onDeclineRequest: (String) -> Unit,
     onToggleVerified: (String, Boolean) -> Unit,
     onMessageMember: (UserProfileUi) -> Unit,
+    onRefreshMembers: () -> Unit,
     onCopied: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -94,21 +96,34 @@ fun CircleMembersScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             item {
-                Column(
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .widthIn(max = 680.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Circle",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = MaterialTheme.colorScheme.onBackground,
-                    )
-                    Text(
-                        text = "Invitation-only membership · zero public discovery",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Circle",
+                            style = MaterialTheme.typography.headlineMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                        Text(
+                            text = "Invitation-only membership · zero public discovery",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    IconButton(
+                        onClick = onRefreshMembers,
+                        modifier = Modifier.testTag("refresh_members_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "Refresh members from Render relay",
+                            tint = AmethystPrimary,
+                        )
+                    }
                 }
             }
 

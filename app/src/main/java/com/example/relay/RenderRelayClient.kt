@@ -40,6 +40,35 @@ data class RemoteRelayEnvelopeDto(
     val mediaId: String?,
 )
 
+data class RemoteCircleMemberDto(
+    val userId: String,
+    val username: String,
+    val role: String,
+    val fingerprint: String,
+    val publicKeyB64: String,
+    val agreementPublicKeyB64: String = "",
+    val joinedAtMs: Long,
+)
+
+data class RemoteConversationDto(
+    val conversationId: String,
+    val title: String,
+    val isGroup: Boolean,
+    val memberUserIds: List<String>,
+    val mlsEpoch: Int,
+    val createdAtMs: Long,
+)
+
+data class RemoteDeviceDto(
+    val deviceId: String,
+    val userId: String,
+    val deviceLabel: String,
+    val platform: String,
+    val fingerprint: String,
+    val revoked: Boolean,
+    val lastActiveMs: Long,
+)
+
 sealed interface RenderApiResult<out T> {
     data class Ok<T>(val value: T) : RenderApiResult<T>
     data class Err(val message: String, val httpCode: Int = 0) : RenderApiResult<Nothing>
@@ -112,6 +141,7 @@ class RenderRelayClient(
         username: String,
         deviceLabel: String,
         publicKeyB64: String,
+        agreementPublicKeyB64: String = "",
         bootstrapToken: String = "",
     ): RenderApiResult<RenderAuthSession> = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
@@ -119,6 +149,7 @@ class RenderRelayClient(
             put("deviceLabel", deviceLabel.ifBlank { "Android Device" })
             put("platform", "android")
             put("publicKeyB64", publicKeyB64)
+            put("agreementPublicKeyB64", agreementPublicKeyB64)
             if (bootstrapToken.isNotBlank()) {
                 put("bootstrapToken", bootstrapToken.trim())
             }
@@ -139,6 +170,7 @@ class RenderRelayClient(
         inviteToken: String,
         deviceLabel: String,
         publicKeyB64: String,
+        agreementPublicKeyB64: String = "",
     ): RenderApiResult<RenderAuthSession> = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("username", username)
@@ -146,6 +178,7 @@ class RenderRelayClient(
             put("deviceLabel", deviceLabel.ifBlank { "Android Device" })
             put("platform", "android")
             put("publicKeyB64", publicKeyB64)
+            put("agreementPublicKeyB64", agreementPublicKeyB64)
         }
         postJson("/v1/auth/redeem-invite", body, sessionToken = null) { json ->
             RenderAuthSession(
@@ -165,6 +198,202 @@ class RenderRelayClient(
         val body = JSONObject().apply { put("ttlHours", ttlHours.coerceIn(1, 168)) }
         postJson("/v1/invitations", body, sessionToken = sessionToken) { json ->
             json.getString("token")
+        }
+    }
+
+    suspend fun fetchMembers(sessionToken: String): RenderApiResult<List<RemoteCircleMemberDto>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl/v1/members")
+                    .header("Authorization", "Bearer $sessionToken")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                        return@runCatching RenderApiResult.Err(err.orEmpty().ifBlank { "HTTP ${resp.code}" }, resp.code)
+                    }
+                    val arr = JSONObject(raw).optJSONArray("members")
+                    val list = mutableListOf<RemoteCircleMemberDto>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            list.add(
+                                RemoteCircleMemberDto(
+                                    userId = obj.getString("userId"),
+                                    username = obj.getString("username"),
+                                    role = obj.optString("role", "MEMBER"),
+                                    fingerprint = obj.optString("fingerprint", ""),
+                                    publicKeyB64 = obj.optString("publicKeyB64", ""),
+                                    agreementPublicKeyB64 = obj.optString("agreementPublicKeyB64", ""),
+                                    joinedAtMs = obj.optLong("joinedAtMs", System.currentTimeMillis()),
+                                )
+                            )
+                        }
+                    }
+                    RenderApiResult.Ok(list)
+                }
+            }.getOrElse { ex ->
+                RenderApiResult.Err(ex.localizedMessage ?: "Network error")
+            }
+        }
+
+    suspend fun revokeInvitation(
+        sessionToken: String,
+        tokenHashHex: String,
+    ): RenderApiResult<Boolean> = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply { put("tokenHashHex", tokenHashHex.lowercase()) }
+        postJson("/v1/invitations/revoke", body, sessionToken = sessionToken) { json ->
+            json.optBoolean("revoked", false)
+        }
+    }
+
+    suspend fun fetchDevices(sessionToken: String): RenderApiResult<List<RemoteDeviceDto>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl/v1/devices")
+                    .header("Authorization", "Bearer $sessionToken")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                        return@runCatching RenderApiResult.Err(err.orEmpty().ifBlank { "HTTP ${resp.code}" }, resp.code)
+                    }
+                    val arr = JSONObject(raw).optJSONArray("devices")
+                    val list = mutableListOf<RemoteDeviceDto>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            list.add(
+                                RemoteDeviceDto(
+                                    deviceId = obj.getString("deviceId"),
+                                    userId = obj.getString("userId"),
+                                    deviceLabel = obj.optString("deviceLabel", "Device"),
+                                    platform = obj.optString("platform", "android"),
+                                    fingerprint = obj.optString("fingerprint", ""),
+                                    revoked = obj.optBoolean("revoked", false),
+                                    lastActiveMs = obj.optLong("lastActiveMs", System.currentTimeMillis()),
+                                )
+                            )
+                        }
+                    }
+                    RenderApiResult.Ok(list)
+                }
+            }.getOrElse { ex ->
+                RenderApiResult.Err(ex.localizedMessage ?: "Network error")
+            }
+        }
+
+    suspend fun revokeDevice(
+        sessionToken: String,
+        deviceId: String,
+    ): RenderApiResult<Boolean> = withContext(Dispatchers.IO) {
+        postJson("/v1/devices/$deviceId/revoke", JSONObject(), sessionToken = sessionToken) { json ->
+            json.optBoolean("revoked", false)
+        }
+    }
+
+    suspend fun fetchConversations(sessionToken: String): RenderApiResult<List<RemoteConversationDto>> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("$baseUrl/v1/conversations")
+                    .header("Authorization", "Bearer $sessionToken")
+                    .get()
+                    .build()
+                client.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        val err = runCatching { JSONObject(raw).optString("error") }.getOrNull()
+                        return@runCatching RenderApiResult.Err(err.orEmpty().ifBlank { "HTTP ${resp.code}" }, resp.code)
+                    }
+                    val arr = JSONObject(raw).optJSONArray("conversations")
+                    val list = mutableListOf<RemoteConversationDto>()
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val obj = arr.getJSONObject(i)
+                            val membersArr = obj.optJSONArray("memberUserIds")
+                            val members = mutableListOf<String>()
+                            if (membersArr != null) {
+                                for (j in 0 until membersArr.length()) {
+                                    members.add(membersArr.getString(j))
+                                }
+                            }
+                            list.add(
+                                RemoteConversationDto(
+                                    conversationId = obj.getString("conversationId"),
+                                    title = obj.optString("title", ""),
+                                    isGroup = obj.optBoolean("isGroup", false),
+                                    memberUserIds = members,
+                                    mlsEpoch = obj.optInt("mlsEpoch", 1),
+                                    createdAtMs = obj.optLong("createdAtMs", System.currentTimeMillis()),
+                                )
+                            )
+                        }
+                    }
+                    RenderApiResult.Ok(list)
+                }
+            }.getOrElse { ex ->
+                RenderApiResult.Err(ex.localizedMessage ?: "Network error")
+            }
+        }
+
+    suspend fun ensureConversation(
+        sessionToken: String,
+        conversationId: String,
+        title: String,
+        isGroup: Boolean,
+        memberUserIds: List<String>,
+    ): RenderApiResult<String> = withContext(Dispatchers.IO) {
+        val membersJson = org.json.JSONArray().apply {
+            memberUserIds.distinct().forEach { put(it) }
+        }
+        val body = JSONObject().apply {
+            put("conversationId", conversationId)
+            put("title", title.take(80))
+            put("isGroup", isGroup)
+            put("memberUserIds", membersJson)
+        }
+        postJson("/v1/conversations", body, sessionToken = sessionToken) { json ->
+            json.getString("conversationId")
+        }
+    }
+
+    suspend fun enqueueEnvelope(
+        sessionToken: String,
+        messageId: String,
+        conversationId: String,
+        recipientUserIds: List<String>,
+        ciphertextB64: String,
+        ivB64: String,
+        aad: String,
+        signatureB64: String,
+        messageType: String,
+        mediaId: String? = null,
+        ttlSeconds: Int = 604800,
+    ): RenderApiResult<String> = withContext(Dispatchers.IO) {
+        val recipientsJson = org.json.JSONArray().apply {
+            recipientUserIds.distinct().forEach { put(it) }
+        }
+        val body = JSONObject().apply {
+            put("messageId", messageId)
+            put("conversationId", conversationId)
+            put("recipientUserIds", recipientsJson)
+            put("ciphertextB64", ciphertextB64)
+            put("ivB64", ivB64)
+            put("aad", aad)
+            put("signatureB64", signatureB64)
+            put("messageType", messageType)
+            if (!mediaId.isNullOrBlank()) put("mediaId", mediaId)
+            put("ttlSeconds", ttlSeconds.coerceIn(60, 604800))
+        }
+        postJson("/v1/relay/enqueue", body, sessionToken = sessionToken) { json ->
+            json.optString("status", "QUEUED_TTL")
         }
     }
 
@@ -226,6 +455,8 @@ class RenderRelayClient(
         sessionToken: String,
         onAuthenticated: () -> Unit,
         onWakeup: () -> Unit,
+        onMembersUpdated: () -> Unit = {},
+        onConversationsUpdated: () -> Unit = {},
         onDisconnected: (String) -> Unit,
     ) {
         disconnectWakeupSocket()
@@ -247,6 +478,8 @@ class RenderRelayClient(
                         when (json.optString("type")) {
                             "authenticated" -> onAuthenticated()
                             "new_private_message" -> onWakeup()
+                            "members_updated" -> onMembersUpdated()
+                            "conversations_updated" -> onConversationsUpdated()
                         }
                     }
                 }

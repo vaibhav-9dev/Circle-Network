@@ -252,6 +252,7 @@ fun CircleApp(vm: CircleViewModel = viewModel()) {
                             onDeclineRequest = vm::declineRequest,
                             onToggleVerified = vm::toggleVerified,
                             onMessageMember = vm::openDirectChatWith,
+                            onRefreshMembers = { vm.syncRenderMembers(showFeedback = true) },
                             onCopied = { vm.showMessage("Invitation token copied.") },
                         )
                         AppTab.VAULT -> VaultSecurityScreen(

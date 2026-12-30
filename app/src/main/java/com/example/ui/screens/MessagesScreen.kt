@@ -322,13 +322,17 @@ private fun ConversationRow(
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        imageVector = if (conversation.lastMessageStatus == "QUEUED_RELAY") {
-                            Icons.Outlined.HourglassTop
-                        } else {
+                        imageVector = if (conversation.lastMessageStatus == "DELIVERED_ACKED") {
                             Icons.Outlined.DoneAll
+                        } else {
+                            Icons.Outlined.HourglassTop
                         },
                         contentDescription = null,
-                        tint = if (conversation.lastMessageStatus == "QUEUED_RELAY") AmberCaution else VerifiedEmerald,
+                        tint = when (conversation.lastMessageStatus) {
+                            "LOCAL_ONLY" -> CrimsonAlert
+                            "QUEUED_RELAY" -> AmberCaution
+                            else -> VerifiedEmerald
+                        },
                         modifier = Modifier.size(14.dp),
                     )
                     Spacer(modifier = Modifier.width(5.dp))
@@ -631,6 +635,7 @@ private fun MessageBubble(
     onAckClick: () -> Unit,
 ) {
     val isQueued = msg.relayStatus == "QUEUED_RELAY"
+    val isLocalOnly = msg.relayStatus == "LOCAL_ONLY"
     Column(
         modifier = Modifier.fillMaxWidth(),
         horizontalAlignment = if (msg.isFromMe) Alignment.End else Alignment.Start,
@@ -682,7 +687,7 @@ private fun MessageBubble(
                     ) {
                         Icon(Icons.Rounded.GraphicEq, contentDescription = null, tint = AmethystPrimary)
                         Text(
-                            text = "Voice note · ${msg.durationSec}s",
+                            text = if (msg.durationSec > 0) "Voice note · ${msg.durationSec}s" else msg.body,
                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                             color = MaterialTheme.colorScheme.onBackground,
                         )
@@ -710,38 +715,29 @@ private fun MessageBubble(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Icon(
-                        imageVector = if (isQueued) Icons.Outlined.HourglassTop else Icons.Outlined.DoneAll,
+                        imageVector = if (isQueued || isLocalOnly) Icons.Outlined.HourglassTop else Icons.Outlined.DoneAll,
                         contentDescription = null,
-                        tint = if (isQueued) AmberCaution else VerifiedEmerald,
+                        tint = when {
+                            isLocalOnly -> CrimsonAlert
+                            isQueued -> AmberCaution
+                            else -> VerifiedEmerald
+                        },
                         modifier = Modifier.size(12.dp),
                     )
                     Text(
-                        text = if (isQueued) "Queued on relay" else "Purged from relay",
+                        text = when {
+                            isLocalOnly -> "Local only (not sent)"
+                            isQueued -> "Queued on relay"
+                            else -> "Delivered & purged"
+                        },
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                        color = if (isQueued) AmberCaution else VerifiedEmerald,
+                        color = when {
+                            isLocalOnly -> CrimsonAlert
+                            isQueued -> AmberCaution
+                            else -> VerifiedEmerald
+                        },
                     )
                 }
-            }
-        }
-
-        if (isQueued) {
-            Spacer(modifier = Modifier.height(4.dp))
-            OutlinedButton(
-                onClick = onAckClick,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(1.dp, VerifiedEmerald.copy(alpha = 0.45f)),
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("ack_msg_${msg.messageId}"),
-            ) {
-                Icon(Icons.Outlined.DoneAll, contentDescription = null, tint = VerifiedEmerald, modifier = Modifier.size(14.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Simulate persistence ACK & purge",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = VerifiedEmerald,
-                )
             }
         }
     }

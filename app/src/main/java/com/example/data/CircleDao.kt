@@ -64,6 +64,9 @@ interface CircleDao {
     @Query("SELECT * FROM invitations WHERE tokenHashHex = :hashHex LIMIT 1")
     suspend fun findInvitationByHash(hashHex: String): InvitationEntity?
 
+    @Query("SELECT * FROM invitations WHERE inviteId = :inviteId LIMIT 1")
+    suspend fun getInvitationById(inviteId: String): InvitationEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertInvitation(invite: InvitationEntity)
 

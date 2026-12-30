@@ -1,5 +1,7 @@
 package com.example.crypto
 
+import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.KeyFactory
@@ -11,6 +13,7 @@ import java.security.PublicKey
 import java.security.SecureRandom
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
@@ -28,6 +31,7 @@ interface LocalKeyProvider {
     fun getOrCreateDatabaseKey(): SecretKey
     fun getOrCreateIdentityKeyPair(): KeyPair
     fun exportIdentityPublicKeyB64(): String
+    fun exportAgreementPublicKeyB64(): String
     fun computeKeyFingerprint(publicKeyB64: String): String
     fun encryptLocalField(plaintext: String, aad: String): EncryptedBlob
     fun decryptLocalField(blob: EncryptedBlob): String
@@ -101,10 +105,19 @@ object AesGcmCipher {
 class AndroidKeystoreProvider(
     private val dbAlias: String = "circle_local_db_aes_v1",
     private val identityAlias: String = "circle_device_identity_ec_v1",
+    private val keyPrefs: SharedPreferences? = null,
 ) : LocalKeyProvider {
 
     override val isHardwareBacked: Boolean = true
     private var cachedAgreementKeyPair: KeyPair? = null
+
+    companion object {
+        private const val PREF_ECDH_PRIV_CT = "ecdh_priv_ct"
+        private const val PREF_ECDH_PRIV_IV = "ecdh_priv_iv"
+        private const val PREF_ECDH_PRIV_AAD = "ecdh_priv_aad"
+        private const val PREF_ECDH_PUB_B64 = "ecdh_pub_b64"
+        private const val ECDH_AAD = "v1|device-ecdh-private"
+    }
 
     private fun keyStore(): KeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
@@ -148,13 +161,58 @@ class AndroidKeystoreProvider(
 
     private fun getOrCreateAgreementKeyPair(): KeyPair {
         cachedAgreementKeyPair?.let { return it }
+
+        // Restore sealed P-256 ECDH keypair from app-private prefs encrypted by AndroidKeyStore AES-256-GCM
+        val prefs = keyPrefs
+        if (prefs != null) {
+            val privCt = prefs.getString(PREF_ECDH_PRIV_CT, null)
+            val privIv = prefs.getString(PREF_ECDH_PRIV_IV, null)
+            val privAad = prefs.getString(PREF_ECDH_PRIV_AAD, null)
+            val pubB64 = prefs.getString(PREF_ECDH_PUB_B64, null)
+            if (!privCt.isNullOrBlank() && !privIv.isNullOrBlank() && !privAad.isNullOrBlank() && !pubB64.isNullOrBlank()) {
+                val restored = runCatching {
+                    val privBytes = AesGcmCipher.decrypt(
+                        getOrCreateDatabaseKey(),
+                        EncryptedBlob(ciphertextB64 = privCt, ivB64 = privIv, aad = privAad),
+                    )
+                    val kf = KeyFactory.getInstance("EC")
+                    val priv = kf.generatePrivate(PKCS8EncodedKeySpec(privBytes))
+                    val pub = kf.generatePublic(X509EncodedKeySpec(SafeBase64.decode(pubB64)))
+                    KeyPair(pub, priv)
+                }.getOrNull()
+                if (restored != null) {
+                    cachedAgreementKeyPair = restored
+                    return restored
+                }
+            }
+        }
+
         val kpg = KeyPairGenerator.getInstance("EC")
         kpg.initialize(ECGenParameterSpec("secp256r1"), SecureRandom())
-        return kpg.generateKeyPair().also { cachedAgreementKeyPair = it }
+        val pair = kpg.generateKeyPair()
+        if (prefs != null) {
+            runCatching {
+                val sealedPriv = AesGcmCipher.encryptWithKeystoreKey(
+                    key = getOrCreateDatabaseKey(),
+                    plaintext = pair.private.encoded,
+                    aad = ECDH_AAD,
+                )
+                prefs.edit()
+                    .putString(PREF_ECDH_PRIV_CT, sealedPriv.ciphertextB64)
+                    .putString(PREF_ECDH_PRIV_IV, sealedPriv.ivB64)
+                    .putString(PREF_ECDH_PRIV_AAD, sealedPriv.aad)
+                    .putString(PREF_ECDH_PUB_B64, SafeBase64.encode(pair.public.encoded))
+                    .apply()
+            }
+        }
+        return pair.also { cachedAgreementKeyPair = it }
     }
 
     override fun exportIdentityPublicKeyB64(): String =
         SafeBase64.encode(getOrCreateIdentityKeyPair().public.encoded)
+
+    override fun exportAgreementPublicKeyB64(): String =
+        SafeBase64.encode(getOrCreateAgreementKeyPair().public.encoded)
 
     override fun computeKeyFingerprint(publicKeyB64: String): String {
         val hex = HkdfSha256.sha256Hex(SafeBase64.decode(publicKeyB64)).uppercase()
@@ -220,6 +278,7 @@ class SoftwareTestKeyProvider(
     override fun getOrCreateDatabaseKey(): SecretKey = dbKey
     override fun getOrCreateIdentityKeyPair(): KeyPair = keyPair
     override fun exportIdentityPublicKeyB64(): String = SafeBase64.encode(keyPair.public.encoded)
+    override fun exportAgreementPublicKeyB64(): String = SafeBase64.encode(keyPair.public.encoded)
 
     override fun computeKeyFingerprint(publicKeyB64: String): String {
         val hex = HkdfSha256.sha256Hex(SafeBase64.decode(publicKeyB64)).uppercase()
@@ -268,11 +327,13 @@ class SoftwareTestKeyProvider(
  * only when the AndroidKeyStore provider is unavailable (e.g., Robolectric JVM tests).
  */
 object KeyProviderFactory {
-    fun createDefault(): LocalKeyProvider =
+    fun createDefault(context: Context? = null): LocalKeyProvider =
         runCatching {
-            val provider = AndroidKeystoreProvider()
+            val prefs = context?.applicationContext?.getSharedPreferences("circle_device_keys", Context.MODE_PRIVATE)
+            val provider = AndroidKeystoreProvider(keyPrefs = prefs)
             provider.getOrCreateDatabaseKey()
             provider.getOrCreateIdentityKeyPair()
+            provider.exportAgreementPublicKeyB64()
             provider
         }.getOrElse {
             SoftwareTestKeyProvider()
