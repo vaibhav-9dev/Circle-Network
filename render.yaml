@@ -2,7 +2,7 @@ services:
   - type: web
     name: circle-ephemeral-relay
     runtime: node
-    plan: starter
+    plan: free
     rootDir: services/api
     buildCommand: npm install && npm run build
     startCommand: npm start
@@ -10,15 +10,7 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: DATABASE_URL
-        fromDatabase:
-          name: circle-postgres
-          property: connectionString
       - key: ALLOWED_ORIGINS
         sync: false
-
-databases:
-  - name: circle-postgres
-    plan: starter
-    postgresMajorVersion: "16"
-    ipAllowList: []
+      - key: OWNER_BOOTSTRAP_TOKEN
+        sync: false
