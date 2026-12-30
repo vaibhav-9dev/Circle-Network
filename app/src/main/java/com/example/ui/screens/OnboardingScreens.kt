@@ -35,6 +35,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -575,13 +576,27 @@ private fun RecoveryStepScreen(
 
         Button(
             onClick = onFinish,
+            enabled = !state.isFinishingOnboarding,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(54.dp)
                 .testTag("enter_circle_button"),
             shape = RoundedCornerShape(16.dp),
         ) {
-            Text("Enter Circle", style = MaterialTheme.typography.labelLarge)
+            if (state.isFinishingOnboarding) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = if (state.authMode == AuthMode.INVITE_JOIN) "Verifying invite…" else "Setting up…",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            } else {
+                Text("Enter Circle", style = MaterialTheme.typography.labelLarge)
+            }
         }
     }
 }

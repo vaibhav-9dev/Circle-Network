@@ -344,6 +344,65 @@ class CircleRepository(
     }
 
     /**
+     * Persists a member identity whose single-use invite token was verified and redeemed
+     * remotely on the live Render relay.
+     */
+    suspend fun registerRemoteMember(
+        userId: String,
+        usernameRaw: String,
+        deviceNameRaw: String,
+        recoveryKey: String,
+        role: String,
+        fingerprint: String,
+    ): CircleOpResult<UserProfileUi> = withContext(Dispatchers.IO) {
+        val username = normalizeUsername(usernameRaw)
+            ?: return@withContext CircleOpResult.Err("Username must be 3–24 letters, numbers, or underscores.")
+        val now = System.currentTimeMillis()
+        val pubKeyB64 = keyProvider.exportIdentityPublicKeyB64()
+        val bioBlob = keyProvider.encryptLocalField("Invited circle member", "v1|bio|$userId")
+
+        val memberEntity = UserEntity(
+            userId = userId,
+            username = username,
+            bioCiphertextB64 = bioBlob.ciphertextB64,
+            bioIvB64 = bioBlob.ivB64,
+            bioAad = bioBlob.aad,
+            role = role.ifBlank { "MEMBER" },
+            publicKeyB64 = pubKeyB64,
+            fingerprint = fingerprint,
+            isVerified = true,
+            isCurrentUser = true,
+            avatarDrawableKey = "initials",
+            joinedAtMs = now,
+        )
+        dao.clearCurrentUserFlags()
+        dao.upsertUser(memberEntity)
+        dao.upsertDevice(
+            DeviceEntity(
+                deviceId = "dev_${UUID.randomUUID().toString().take(8)}",
+                userId = userId,
+                deviceName = deviceNameRaw.trim().ifBlank { defaultDeviceName() },
+                platform = "Android ${Build.VERSION.RELEASE ?: "15"}",
+                publicKeyFingerprint = fingerprint,
+                isCurrentDevice = true,
+                lastActiveMs = now,
+            )
+        )
+        val vaultJson = """{"userId":"$userId","username":"$username","fingerprint":"$fingerprint","createdAtMs":$now}"""
+        val encryptedVault = RecoveryKeyManager.encryptBackupVault(recoveryKey, vaultJson, now)
+        dao.upsertRecoveryMetadata(
+            RecoveryMetadataEntity(
+                encryptedVaultJson = """{"v":${encryptedVault.version},"kdf":"${encryptedVault.kdfAlgorithm}","iter":${encryptedVault.iterations},"salt":"${encryptedVault.saltB64}","ct":"${encryptedVault.encryptedBlob.ciphertextB64}","iv":"${encryptedVault.encryptedBlob.ivB64}","aad":"${encryptedVault.encryptedBlob.aad}"}""",
+                keyFingerprint = fingerprint,
+                createdAtMs = now,
+            )
+        )
+        relayEngine.auditLogger.log("REMOTE_INVITE_REDEEMED", userId, "render_relay", outcome = "SINGLE_USE_LOCKED", timestampMs = now)
+        _relayVersion.value += 1
+        CircleOpResult.Ok(memberEntity.toUi())
+    }
+
+    /**
      * Generates a single-use, expiring invitation token. Strictly restricted to the Circle Owner.
      */
     suspend fun generateInvitation(ttlHours: Long): CircleOpResult<InvitationUi> = withContext(Dispatchers.IO) {
@@ -376,6 +435,41 @@ class CircleRepository(
         _relayVersion.value += 1
         CircleOpResult.Ok(entity.toUi())
     }
+
+    /**
+     * Persists an owner-issued invitation token that was registered on the live Render relay,
+     * encrypted locally for display/copying inside the owner's Circle tab.
+     */
+    suspend fun saveRemoteInvitation(rawToken: String, ttlHours: Long): CircleOpResult<InvitationUi> =
+        withContext(Dispatchers.IO) {
+            val current = dao.getCurrentUser()
+                ?: return@withContext CircleOpResult.Err("No authenticated user.")
+            if (current.role != "OWNER") {
+                return@withContext CircleOpResult.Err("Only the circle owner can generate invitations.")
+            }
+            val normalized = rawToken.trim().uppercase()
+            val boundedHours = ttlHours.coerceIn(1L, 168L)
+            val now = System.currentTimeMillis()
+            val hashHex = HkdfSha256.sha256Hex(normalized.toByteArray(Charsets.UTF_8))
+            val inviteId = "inv_${UUID.randomUUID().toString().take(8)}"
+            val encryptedToken = keyProvider.encryptLocalField(normalized, "v1|invite|$inviteId")
+
+            val entity = InvitationEntity(
+                inviteId = inviteId,
+                tokenHashHex = hashHex,
+                tokenPreview = normalized.take(8) + "••••",
+                rawTokenEncryptedB64 = encryptedToken.ciphertextB64,
+                rawTokenIvB64 = encryptedToken.ivB64,
+                rawTokenAad = encryptedToken.aad,
+                createdByUserId = current.userId,
+                expiresAtMs = now + boundedHours * 60L * 60L * 1000L,
+                createdAtMs = now,
+            )
+            dao.upsertInvitation(entity)
+            relayEngine.auditLogger.log("REMOTE_INVITE_CREATED", current.userId, inviteId, outcome = "TTL_${boundedHours}H", timestampMs = now)
+            _relayVersion.value += 1
+            CircleOpResult.Ok(entity.toUi())
+        }
 
     suspend fun revokeInvitation(inviteId: String) = withContext(Dispatchers.IO) {
         val current = dao.getCurrentUser() ?: return@withContext

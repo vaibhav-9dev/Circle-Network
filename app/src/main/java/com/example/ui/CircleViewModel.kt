@@ -71,6 +71,7 @@ data class CircleUiState(
     val draftInviteToken: String = "",
     val draftRecoveryKey: String = RecoveryKeyManager.generateRecoveryKey(),
     val recoveryConfirmed: Boolean = false,
+    val isFinishingOnboarding: Boolean = false,
     val onboardingError: String? = null,
     // Live Relay & Local DB Inspector
     val relaySnapshot: List<RelayEnvelope> = emptyList(),
@@ -251,38 +252,135 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
 
     fun finishOnboarding() {
         val state = _uiState.value
+        if (state.isFinishingOnboarding) return
         if (!state.recoveryConfirmed) {
             _uiState.value = state.copy(onboardingError = "Confirm you saved your recovery key to continue.")
             return
         }
+        _uiState.value = state.copy(isFinishingOnboarding = true, onboardingError = null)
+
         viewModelScope.launch {
-            val result = if (state.authMode == AuthMode.OWNER_BOOTSTRAP) {
-                repository.bootstrapOwnerCircle(
+            if (state.authMode == AuthMode.OWNER_BOOTSTRAP) {
+                val result = repository.bootstrapOwnerCircle(
                     usernameRaw = state.draftUsername,
                     deviceNameRaw = state.draftDeviceName,
                     recoveryKey = state.draftRecoveryKey,
                 )
-            } else {
-                repository.joinWithInviteToken(
-                    usernameRaw = state.draftUsername,
-                    tokenRaw = state.draftInviteToken,
-                    deviceNameRaw = state.draftDeviceName,
-                    recoveryKey = state.draftRecoveryKey,
-                )
-            }
-            when (result) {
-                is CircleOpResult.Ok -> {
-                    _uiState.value = _uiState.value.copy(
-                        isOnboarded = true,
-                        currentUser = result.value,
-                        onboardingError = null,
-                        selectedTab = AppTab.FEED,
-                        snackbarMessage = "Device keys generated and locked inside Android Keystore.",
-                    )
-                    refreshInspector()
+                when (result) {
+                    is CircleOpResult.Ok -> {
+                        _uiState.value = _uiState.value.copy(
+                            isOnboarded = true,
+                            currentUser = result.value,
+                            isFinishingOnboarding = false,
+                            onboardingError = null,
+                            selectedTab = AppTab.FEED,
+                            snackbarMessage = "Device keys generated and locked inside Android Keystore.",
+                        )
+                        refreshInspector()
+                        // Best-effort auto-connect owner to Render so shareable invites work immediately
+                        if (renderSessionToken.isNullOrBlank()) {
+                            connectRenderAsOwner("")
+                        }
+                    }
+                    is CircleOpResult.Err -> {
+                        _uiState.value = _uiState.value.copy(
+                            isFinishingOnboarding = false,
+                            onboardingError = result.message,
+                        )
+                    }
                 }
-                is CircleOpResult.Err -> {
-                    _uiState.value = _uiState.value.copy(onboardingError = result.message)
+            } else {
+                // Verify & redeem the single-use invite token against the live Render relay
+                // so friends on separate devices can join seamlessly.
+                val cleanUsername = state.draftUsername.trim().lowercase().removePrefix("@")
+                val cleanToken = state.draftInviteToken.trim().uppercase()
+                val deviceLabel = state.draftDeviceName.trim()
+                    .ifBlank { Build.MODEL?.takeIf { it.isNotBlank() } ?: "Android Device" }
+                val remoteResult = renderClient.redeemInvite(
+                    username = cleanUsername,
+                    inviteToken = cleanToken,
+                    deviceLabel = deviceLabel,
+                    publicKeyB64 = keyProvider.exportIdentityPublicKeyB64(),
+                )
+                when (remoteResult) {
+                    is RenderApiResult.Ok -> {
+                        val session = remoteResult.value
+                        val localResult = repository.registerRemoteMember(
+                            userId = session.userId,
+                            usernameRaw = cleanUsername,
+                            deviceNameRaw = deviceLabel,
+                            recoveryKey = state.draftRecoveryKey,
+                            role = session.role,
+                            fingerprint = session.fingerprint,
+                        )
+                        when (localResult) {
+                            is CircleOpResult.Ok -> {
+                                saveEncryptedRenderSession(session.sessionToken)
+                                renderSessionToken = session.sessionToken
+                                _uiState.value = _uiState.value.copy(
+                                    isOnboarded = true,
+                                    currentUser = localResult.value,
+                                    isFinishingOnboarding = false,
+                                    onboardingError = null,
+                                    hasRenderSession = true,
+                                    renderOnline = true,
+                                    selectedTab = AppTab.FEED,
+                                    snackbarMessage = "Joined circle via Render relay. Keys locked on device.",
+                                )
+                                openRenderWakeupSocket(session.sessionToken)
+                                refreshInspector()
+                            }
+                            is CircleOpResult.Err -> {
+                                _uiState.value = _uiState.value.copy(
+                                    isFinishingOnboarding = false,
+                                    onboardingError = localResult.message,
+                                )
+                            }
+                        }
+                    }
+                    is RenderApiResult.Err -> {
+                        if (remoteResult.httpCode == 0) {
+                            // Offline fallback for same-device testing only
+                            val localFallback = repository.joinWithInviteToken(
+                                usernameRaw = state.draftUsername,
+                                tokenRaw = state.draftInviteToken,
+                                deviceNameRaw = state.draftDeviceName,
+                                recoveryKey = state.draftRecoveryKey,
+                            )
+                            when (localFallback) {
+                                is CircleOpResult.Ok -> {
+                                    _uiState.value = _uiState.value.copy(
+                                        isOnboarded = true,
+                                        currentUser = localFallback.value,
+                                        isFinishingOnboarding = false,
+                                        onboardingError = null,
+                                        selectedTab = AppTab.FEED,
+                                        snackbarMessage = "Joined local circle (relay unreachable).",
+                                    )
+                                    refreshInspector()
+                                }
+                                is CircleOpResult.Err -> {
+                                    _uiState.value = _uiState.value.copy(
+                                        isFinishingOnboarding = false,
+                                        onboardingError = "Could not reach Render relay (free tier may take ~20s to wake). Check internet and tap Enter Circle again.",
+                                    )
+                                }
+                            }
+                        } else {
+                            val friendly = when (remoteResult.httpCode) {
+                                404 -> "Invitation token not found on relay. Ask the owner to connect in Vault → Render Live Sync and send a fresh invite."
+                                403 -> "This invitation token was revoked by the owner."
+                                409 -> "This invite was already used, or your username is already taken."
+                                410 -> "This invitation token has expired."
+                                400 -> "Enter a valid invite token and username (3–24 letters, numbers, dots, or underscores)."
+                                else -> remoteResult.message
+                            }
+                            _uiState.value = _uiState.value.copy(
+                                isFinishingOnboarding = false,
+                                onboardingError = friendly,
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -445,12 +543,31 @@ class CircleViewModel(application: Application) : AndroidViewModel(application) 
     // Invites, Members, Devices
     fun generateInvite(ttlHours: Long) {
         viewModelScope.launch {
-            when (val res = repository.generateInvitation(ttlHours)) {
-                is CircleOpResult.Ok -> {
-                    showMessage("Single-use invite generated (expires in ${ttlHours}h).")
-                    refreshInspector()
+            val sessionToken = renderSessionToken
+            if (sessionToken.isNullOrBlank()) {
+                showMessage("Connect in Vault → Render Live Sync first so friends on other phones can redeem your invite.")
+                return@launch
+            }
+            when (val remoteRes = renderClient.createInvite(sessionToken, ttlHours.toInt())) {
+                is RenderApiResult.Ok -> {
+                    when (val saved = repository.saveRemoteInvitation(remoteRes.value, ttlHours)) {
+                        is CircleOpResult.Ok -> {
+                            showMessage("Shareable invite created on Render relay (expires in ${ttlHours}h).")
+                            refreshInspector()
+                        }
+                        is CircleOpResult.Err -> showMessage(saved.message)
+                    }
                 }
-                is CircleOpResult.Err -> showMessage(res.message)
+                is RenderApiResult.Err -> {
+                    if (remoteRes.httpCode == 401) {
+                        clearRenderSession("Session expired (free-tier relay may have restarted) — reconnect.")
+                        showMessage("Render session expired after restart. Reconnect in Vault → Render Live Sync, then create the invite.")
+                    } else if (remoteRes.httpCode == 403) {
+                        showMessage("Only the circle owner connected on Render can create invites.")
+                    } else {
+                        showMessage("Could not create invite on relay: ${remoteRes.message}")
+                    }
+                }
             }
         }
     }
